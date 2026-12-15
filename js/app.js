@@ -245,24 +245,42 @@ function wispState(){const v=load(WISP_MODE_KEY)==='custom'?customWisp():getWisp
 function wispShow(){
   const mode=$('#wisp-mode')?.value||load(WISP_MODE_KEY)||'auto';
   const row=$('#wisp-custom-row');if(row){row.hidden=mode!=='custom';row.style.display=mode==='custom'?'flex':'none';}
-  const status=$('#wst');if(status)status.textContent=mode==='custom'?(customWisp()?'status: custom server saved':'Enter a WSS URL to use your own server'):'status: automatic · Railway → Fly.io → Render';
+  const status=$('#wst');if(status)status.textContent=mode==='custom'?(customWisp()?'status: custom server saved':'Enter a WSS URL to use your own server'):'status: automatic · '+WISP_PROVIDERS.map(provider=>provider.name).join(' → ');
 }
 function probeWisp(url,timeout=10000){
   return new Promise(resolve=>{
     let settled=false,ws;
     const finish=ok=>{if(settled)return;settled=true;clearTimeout(timer);try{ws?.close()}catch(e){}resolve(ok)};
     const timer=setTimeout(()=>finish(false),timeout);
-    try{ws=new WebSocket(url);ws.onopen=()=>finish(true);ws.onerror=()=>finish(false);ws.onclose=()=>finish(false)}catch(e){finish(false)}
+    try{
+      ws=new WebSocket(url);ws.binaryType='arraybuffer';
+      ws.onmessage=event=>{
+        if(!(event.data instanceof ArrayBuffer)||event.data.byteLength<5){finish(false);return}
+        const packet=new DataView(event.data),type=packet.getUint8(0),streamId=packet.getUint32(1,true);
+        finish(streamId===0&&(type===3||type===5));
+      };
+      ws.onerror=()=>finish(false);ws.onclose=()=>finish(false);
+    }catch(e){finish(false)}
   });
+}
+async function wakeRenderWisp(url){
+  let target;
+  try{target=new URL(url);if(target.protocol==='wss:')target.protocol='https:'}catch(e){return}
+  if(!/\.onrender\.com$/i.test(target.hostname))return;
+  const wakeController=new AbortController(),wakeTimer=setTimeout(()=>wakeController.abort(),45000);
+  try{await fetch(target.href,{method:'GET',mode:'no-cors',cache:'no-store',signal:wakeController.signal})}
+  catch(e){}
+  finally{clearTimeout(wakeTimer)}
 }
 let wispFailoverBusy=false;
 async function chooseHealthyWisp(){
   const customMode=load(WISP_MODE_KEY)==='custom',custom=customWisp();
   if(customMode&&!custom)throw new Error('Enter a custom Wisp server URL beginning with wss://, or switch back to automatic.');
-  if(customMode){if(await probeWisp(custom))return custom;throw new Error('Custom Wisp server did not respond. Check the URL or switch back to automatic.')}
+  if(customMode){await wakeRenderWisp(custom);if(await probeWisp(custom))return custom;throw new Error('Custom Wisp server did not respond. Check the URL or switch back to automatic.')}
   const start=providerIndex();
   for(let offset=0;offset<WISP_PROVIDERS.length;offset++){
     const index=(start+offset)%WISP_PROVIDERS.length,provider=WISP_PROVIDERS[index];
+    await wakeRenderWisp(provider.url);
     if(await probeWisp(provider.url)){
       save(WISP_PROVIDER_KEY,String(index));wispShow();
       if(index!==start)toast('Switched to '+provider.name+' Wisp');
@@ -279,6 +297,7 @@ async function monitorWispProviders(){
     if(current&&await probeWisp(current.url,7000))return;
     for(let offset=1;offset<WISP_PROVIDERS.length;offset++){
       const index=(active+offset)%WISP_PROVIDERS.length,provider=WISP_PROVIDERS[index];
+      await wakeRenderWisp(provider.url);
       if(await probeWisp(provider.url,7000)){
         controller.setTransport(new EpoxyClientClass({wisp:provider.url}));
         save(WISP_PROVIDER_KEY,String(index));wispShow();
@@ -669,12 +688,32 @@ f.title=h;draw()}
 function isYoutubeAddress(raw){let value=String(raw||'').trim();if(!value)return false;try{const u=new URL(/^\/\//.test(value)?'https:'+value:/^[a-z][a-z0-9+.-]*:\/\//i.test(value)?value:'https://'+value);const host=u.hostname.toLowerCase().replace(/\.$/,'');return /(^|\.)(youtube\.com|youtube-nocookie\.com|youtu\.be)$/.test(host)}catch(e){return false}}
 function isDirectEmbedAddress(raw){try{const u=new URL(/^https?:\/\//i.test(raw)?raw:'https://'+String(raw||'').trim());return /(^|\.)(nero-tube\.pages\.dev|nero-tube\.onrender\.com|figurestand\.workerlo\.workers\.dev)$/i.test(u.hostname)}catch(e){return false}}
 function isNeroAppAddress(raw){try{const u=new URL(raw);const host=u.hostname.toLowerCase().replace(/^www\./,'');return u.origin===location.origin||['ubg-site-dev.pages.dev','ubg-site.pages.dev','nero-ubg.us.ci','nero-best.coml.lc'].includes(host)}catch(e){return false}}
+async function useRenderWispForDiscord(){
+  const renderIndex=WISP_PROVIDERS.findIndex(provider=>provider.name.toLowerCase()==='render'||/\.onrender\.com/i.test(provider.url));
+  if(renderIndex<0)throw new Error('The Render Wisp provider is not configured.');
+  const provider=WISP_PROVIDERS[renderIndex];
+  await wakeRenderWisp(provider.url);
+  if(!await probeWisp(provider.url,15000))throw new Error('Render Wisp is not responding yet. Discord was not opened through Cloudflare; try again in a moment.');
+  if(!controller||!EpoxyClientClass)throw new Error('NERO proxy is not ready.');
+  controller.setTransport(new EpoxyClientClass({wisp:provider.url}));
+  save(WISP_PROVIDER_KEY,String(renderIndex));wispShow();
+  setProxyStatus('Proxy: Render','ready','Discord is being loaded through the Render Wisp server.');
+  toast('Discord is using Render Wisp.');
+}
+function isDiscordAddress(raw){
+  try{
+    const host=new URL(/^https?:\/\//i.test(raw)?raw:'https://'+String(raw||'').trim()).hostname.toLowerCase().replace(/^www\./,'');
+    return host==='discord.com'||host.endsWith('.discord.com')||host==='discordapp.com'||host.endsWith('.discordapp.com');
+  }catch(e){return false}
+}
 function openUrl(raw,inPage){raw=(raw||'').trim();if(!raw)return;if(isYoutubeAddress(raw))raw='https://nero-tube.pages.dev/';const m=raw.match(/^nero:\/\/(\w+)/);if(m&&names[m[1]])return nav(m[1]==='movies'?'tube':m[1]);
 const v=norm(raw);
 // NERO must not proxy another copy of its own app: nested Scramjet bootstrapping
 // can cause the embedded app to redirect or refresh repeatedly.
 if(isDirectEmbedAddress(v)||isNeroAppAddress(v)){siteTab(v);return}
-initProxy().then(()=>{
+initProxy().then(async()=>{
+// Discord uses Render Wisp; it is not opened through Cloudflare.
+if(isDiscordAddress(v))await useRenderWispForDiscord();
 // Wisp can drop an idle multiplexed connection while NERO itself stays open.
 // Recreate the Epoxy transport after inactivity instead of reusing the dead socket.
 const now=Date.now();
