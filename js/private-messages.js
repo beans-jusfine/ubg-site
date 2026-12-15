@@ -2,6 +2,11 @@
   const client=window.NERO_SUPABASE,$=s=>document.querySelector(s);
   const list=$('#nero-dm-conversations'),empty=$('#nero-dm-empty'),active=$('#nero-dm-active'),head=$('#nero-dm-chat-head'),messageList=$('#nero-dm-message-list'),form=$('#nero-dm-form'),input=$('#nero-dm-input'),newButton=$('#nero-dm-new');
   if(!client||!list||!form)return;
+  const dmSearchWrap=document.createElement('label');dmSearchWrap.className='nero-dm-searchbar';dmSearchWrap.setAttribute('aria-label','Search direct messages');
+  const dmSearchIcon=document.createElement('span');dmSearchIcon.textContent='⌕';dmSearchIcon.setAttribute('aria-hidden','true');
+  const dmSearchInput=document.createElement('input');dmSearchInput.type='search';dmSearchInput.placeholder='Search people and messages…';dmSearchInput.setAttribute('aria-label','Search people and messages');dmSearchInput.autocomplete='off';
+  const dmSearchCount=document.createElement('small');dmSearchCount.className='nero-dm-search-count';dmSearchWrap.append(dmSearchIcon,dmSearchInput,dmSearchCount);list.before(dmSearchWrap);
+  let dmSearchTimer=null,dmSearchRun=0;
   const fileInput=document.createElement('input');fileInput.type='file';fileInput.id='nero-dm-file';fileInput.hidden=true;fileInput.setAttribute('aria-label','Choose a file to send');
   const attachButton=document.createElement('button');attachButton.type='button';attachButton.className='ghost global-chat-attach';attachButton.textContent='＋';attachButton.title='Attach a file';attachButton.setAttribute('aria-label','Attach a file');
   const emojiButton=document.createElement('button');emojiButton.type='button';emojiButton.className='ghost global-chat-emoji';emojiButton.textContent='☺';emojiButton.title='Choose emoji';emojiButton.setAttribute('aria-label','Choose emoji');
@@ -101,11 +106,31 @@
     const latest=new Map();(r.data||[]).forEach(m=>{if(!latest.has(m.conversation_id))latest.set(m.conversation_id,m)});
     conversations.sort((a,b)=>Date.parse(latest.get(b.id)?.created_at||b.created_at)-Date.parse(latest.get(a.id)?.created_at||a.created_at));
     renderConversationList(latest);
+    if(dmSearchInput.value.trim())runDmSearch(dmSearchInput.value);
   }
+  async function runDmSearch(value){
+    const q=String(value||'').trim().toLocaleLowerCase(),run=++dmSearchRun;
+    if(!q){dmSearchCount.textContent='';await loadConversations();return}
+    if(q.length<2){dmSearchCount.textContent='Type 2+ characters';return}
+    list.replaceChildren();dmSearchCount.textContent='Searching…';
+    const people=conversations.map(c=>({conversation:c,person:profileCache.get(c.user_one===user.id?c.user_two:c.user_one)})).filter(x=>x.person&&((x.person.username||'').toLocaleLowerCase().includes(q)||(x.person.display_name||'').toLocaleLowerCase().includes(q)));
+    const ids=conversations.map(c=>c.id);let messages=[];
+    if(ids.length){const needle=q.replace(/[%_]/g,'');if(needle){const result=await client.from('dm_messages').select('id,conversation_id,sender_id,content,created_at,edited_at').in('conversation_id',ids).ilike('content','%'+needle+'%').order('created_at',{ascending:false}).limit(40);if(result.error){if(run===dmSearchRun)dmSearchCount.textContent='Search failed';return}messages=result.data||[]}}
+    if(run!==dmSearchRun)return;
+    const section=(label)=>{const h=document.createElement('div');h.className='nero-dm-search-section';h.textContent=label;list.append(h)};
+    if(people.length){section('PEOPLE');people.forEach(({person})=>{const b=document.createElement('button');b.type='button';b.className='nero-dm-search-result';b.append(avatar(person));const label=document.createElement('span');label.textContent=profileName(person)+' · @'+(person.username||'member');b.append(label);b.addEventListener('click',()=>openConversation(person.id));list.append(b)})}
+    if(messages.length){section('MESSAGES');messages.forEach(m=>{const c=conversations.find(item=>item.id===m.conversation_id);if(!c)return;const otherId=c.user_one===user.id?c.user_two:c.user_one,p=profileCache.get(otherId)||{username:'member'};const b=document.createElement('button');b.type='button';b.className='nero-dm-search-result nero-dm-search-message';const label=document.createElement('span');const who=document.createElement('strong');who.textContent=profileName(p);const snippet=document.createElement('small');snippet.textContent=(m.sender_id===user.id?'You: ':'')+messagePreview(m.content);const time=document.createElement('time');time.textContent=shortTime(m.created_at);label.append(who,snippet);b.append(label,time);b.addEventListener('click',async()=>{await openConversation(otherId);if(!activeConversation||activeConversation.id!==m.conversation_id)return;let row=messageList.querySelector('[data-message-id="'+CSS.escape(String(m.id))+'"]');if(!row){const note=document.createElement('div');note.className='nero-dm-search-older-note';note.textContent='Matching message from earlier in this conversation';messageList.append(note);await renderMessage(m);row=messageList.querySelector('[data-message-id="'+CSS.escape(String(m.id))+'"]')}row?.scrollIntoView({behavior:'smooth',block:'center'});row?.classList.add('nero-dm-search-hit');setTimeout(()=>row?.classList.remove('nero-dm-search-hit'),1800)});list.append(b)})}
+    if(!people.length&&!messages.length){const p=document.createElement('p');p.className='nero-dm-muted';p.textContent='No people or messages found.';list.append(p)}
+    dmSearchCount.textContent=(people.length+messages.length)+' results';
+  }
+  dmSearchInput.addEventListener('input',()=>{if(dmSearchTimer)clearTimeout(dmSearchTimer);dmSearchTimer=setTimeout(()=>runDmSearch(dmSearchInput.value),260)});
+  dmSearchInput.addEventListener('keydown',e=>{if(e.key==='Escape'){dmSearchInput.value='';runDmSearch('');dmSearchInput.blur()}});
+  document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='f'&&document.querySelector('#chat-view')?.classList.contains('on')){const dmPanel=document.querySelector('#chat-view .nero-dm-layout');if(dmPanel&&!active.hidden){e.preventDefault();dmSearchInput.focus();dmSearchInput.select()}}});
   function parseDmPayload(content,prefix){if(!String(content||'').startsWith(prefix))return null;try{return JSON.parse(String(content).slice(prefix.length))}catch(e){return null}}
   function messagePreview(content){const gif=parseDmPayload(content,'NERO_GIF|');if(gif)return 'GIF';const file=parseDmPayload(content,'NERO_FILE|');if(file)return '📎 '+(file.name||'File');return String(content||'')}
   async function renderMessage(m){
-    const own=m.sender_id===user.id,row=document.createElement('article');row.className='nero-dm-message'+(own?' own':'');row.dataset.messageId=String(m.id);
+    const own=m.sender_id===user.id,row=document.createElement('article');row.className='nero-dm-message'+(own?' own':'');row.dataset.messageId=String(m.id);row.dataset.createdAt=m.created_at||'';
+    const previous=[...messageList.children].reverse().find(el=>el.classList.contains('nero-dm-message'));const currentTime=Date.parse(m.created_at),previousTime=Date.parse(previous?.dataset.createdAt||'');const currentDate=Number.isFinite(currentTime)?new Date(currentTime):null,previousDate=Number.isFinite(previousTime)?new Date(previousTime):null;const dateKey=currentDate?currentDate.getFullYear()+'-'+currentDate.getMonth()+'-'+currentDate.getDate():'';const previousDateKey=previousDate?previousDate.getFullYear()+'-'+previousDate.getMonth()+'-'+previousDate.getDate():'';if(currentDate&&dateKey!==previousDateKey){const divider=document.createElement('div');divider.className='nero-dm-date-divider';const label=document.createElement('span');const today=new Date(),yesterday=new Date(today);yesterday.setDate(today.getDate()-1);const sameDay=(a,b)=>a.getFullYear()===b.getFullYear()&&a.getMonth()===b.getMonth()&&a.getDate()===b.getDate();label.textContent=sameDay(currentDate,today)?'Today':sameDay(currentDate,yesterday)?'Yesterday':currentDate.toLocaleDateString([],{weekday:'long',month:'long',day:'numeric',year:currentDate.getFullYear()===today.getFullYear()?undefined:'numeric'});divider.append(label);messageList.append(divider)}
     const bubble=document.createElement('div');bubble.className='nero-dm-bubble';
     const gif=parseDmPayload(m.content,'NERO_GIF|'),file=parseDmPayload(m.content,'NERO_FILE|');
     if(gif&&isKlipyUrl(gif.url)){const img=document.createElement('img');img.className='nero-dm-media-image';img.src=gif.url;img.alt=gif.title||'GIF';img.loading='lazy';bubble.append(img)}
@@ -117,7 +142,7 @@
         const size=document.createElement('small');size.className='nero-dm-file-size';size.textContent=(Number(file.size||0)/1048576).toFixed(file.size>=1048576?1:2)+' MB';bubble.append(size);
       }else{const p=document.createElement('p');p.textContent='Attachment unavailable';bubble.append(p)}
     }else{const text=document.createElement('p');text.textContent=String(m.content||'');bubble.append(text)}
-    const meta=document.createElement('div');meta.className='nero-dm-message-meta';const time=document.createElement('time');time.textContent=shortTime(m.created_at)+(m.edited_at?' · edited':'');time.title=fullTime(m.created_at);meta.append(time);
+    const meta=document.createElement('div');meta.className='nero-dm-message-meta';const author=document.createElement('span');author.className='nero-dm-message-author';author.textContent=own?'You':profileName(activeOther||{});const time=document.createElement('time');time.textContent=shortTime(m.created_at)+(m.edited_at?' · edited':'');time.title=fullTime(m.created_at);meta.append(author,time);
     if(own){
       if(!gif&&!file){const edit=document.createElement('button');edit.type='button';edit.textContent='Edit';edit.addEventListener('click',async()=>{const next=prompt('Edit your message:',m.content);if(next===null)return;const content=next.trim();if(!content||content.length>2000)return;const {error}=await client.from('dm_messages').update({content,edited_at:new Date().toISOString()}).eq('id',m.id);if(error)alert(error.message);else await loadMessages()});meta.append(edit)}
       const del=document.createElement('button');del.type='button';del.textContent='Delete';del.addEventListener('click',async()=>{if(!confirm('Delete this message?'))return;const {error}=await client.from('dm_messages').delete().eq('id',m.id);if(error)alert(error.message);else await loadMessages()});meta.append(del);
